@@ -63,11 +63,11 @@ exports.handler = async (event) => {
   const left = () => 8500 - (Date.now() - start);
   let last = { status: 503 };
 
-  async function call(url, headers, payload) {
+  async function call(url, headers, payload, cap) {
     const l = left();
     if (l < 1500) return { skip: true };
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), Math.min(l, hasImage ? 8000 : 6000));
+    const timer = setTimeout(() => ctrl.abort(), Math.min(l, cap || (hasImage ? 8000 : 6000)));
     try {
       const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(payload), signal: ctrl.signal });
       const data = await r.json().catch(() => ({}));
@@ -93,6 +93,7 @@ exports.handler = async (event) => {
     if (res.ok) {
       let t = res.data?.choices?.[0]?.message?.content;
       if (t) t = t.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+      if (t && t.includes("\uFFFD")) { console.log("bad chars:", model); t = null; }
       if (t) return t;
     }
     if (!res.skip) {
@@ -102,6 +103,46 @@ exports.handler = async (event) => {
     return null;
   };
   const gemModels = () => [...new Set([process.env.GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"].filter(Boolean))];
+
+  // ----- Aaj ki tarikh + (agar key ho) web search: purane/galat jawab se bachne ke liye -----
+  const lastUser = history[history.length - 1].content;
+  const today = new Date().toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "long", year: "numeric" });
+  system += `\n\nToday's date is ${today}. Your training knowledge has a cutoff and can be outdated. For recent events, news, prices, sports results, or who currently holds a post (like a chief minister, minister or CEO), do not guess from memory. If web search results are given below, treat them as the source of truth. If not, clearly say you are not sure and suggest checking a recent news source. If the user says your answer is wrong, do not repeat the same claim confidently; admit that you may be outdated.`;
+
+  const needsSearch = (t) =>
+    /\b(who is|who's|current|currently|latest|today|tonight|news|price|rate|score|result|winner|election|chief minister|prime minister|president|ceo|released|202[5-9])\b/i.test(t) ||
+    /(aaj|abhi|taaza|kaun hai|kon hai|mukhyamantri|pradhan ?mantri|samachar|khabar)/i.test(t) ||
+    /(आज|अभी|ताज़ा|मुख्यमंत्री|प्रधानमंत्री|कौन है|समाचार|खबर)/.test(t) ||
+    /(ବର୍ତ୍ତମାନ|ମୁଖ୍ୟମନ୍ତ୍ରୀ|ପ୍ରଧାନମନ୍ତ୍ରୀ|ଆଜି|ଖବର|କିଏ)/.test(t);
+
+  if (process.env.TAVILY_API_KEY && !hasImage && !(doc && doc.text) && needsSearch(lastUser) && left() > 4500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    try {
+      const r = await fetch("https://api.tavily.com/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.TAVILY_API_KEY },
+        body: JSON.stringify({ query: lastUser.slice(0, 300), search_depth: "basic", max_results: 4, include_answer: "basic" }),
+        signal: ctrl.signal,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && (d.answer || (d.results || []).length)) {
+        const parts = [];
+        if (d.answer) parts.push("Summary: " + String(d.answer).slice(0, 600));
+        (d.results || []).slice(0, 4).forEach((x, i) => {
+          let host = "";
+          try { host = new URL(x.url).hostname; } catch (e) {}
+          parts.push(`[${i + 1}] ${String(x.title || "").slice(0, 100)} (${host}): ${String(x.content || "").slice(0, 350)}`);
+        });
+        system += "\n\nWeb search results fetched just now for the user's question (use as the source of truth for current facts; mention the source name briefly):\n" + parts.join("\n");
+        console.log("search used");
+      } else console.log("search fail:", r.status);
+    } catch (e) {
+      console.log("search error");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   // ----- Photo ke saath: Groq aur Gemini ek saath, jo pehle jawab de -----
   if (hasImage) {
@@ -131,7 +172,7 @@ exports.handler = async (event) => {
           const res = await call(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { "x-goog-api-key": gemKey }, { systemInstruction: { parts: [{ text: system }] }, contents });
           if (res.ok) {
             const t = res.data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
-            if (t) return t;
+            if (t && !t.includes("\uFFFD")) return t;
           }
           if (!res.skip) { last = { status: res.status }; console.log("fail:", model, res.status, String(res.data?.error?.message || "").slice(0, 140)); }
         }
@@ -145,36 +186,51 @@ exports.handler = async (event) => {
 
   // ----- Sirf text -----
   const sysMsg = { role: "system", content: system };
-  if (groqKey) {
-    for (const model of [...new Set([process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"].filter(Boolean))]) {
-      const t = await openai("https://api.groq.com/openai/v1/chat/completions", groqKey, model, [sysMsg, ...history]);
-      if (t) return json(200, { reply: t });
-    }
-  }
-  if (nvKey) {
-    for (const model of [...new Set([process.env.NVIDIA_MODEL, "meta/llama-3.3-70b-instruct", "openai/gpt-oss-120b"].filter(Boolean))]) {
-      const t = await openai("https://integrate.api.nvidia.com/v1/chat/completions", nvKey, model, [sysMsg, ...history]);
-      if (t) return json(200, { reply: t });
-    }
-  }
-  if (orKey) {
-    const model = process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free";
-    const t = await openai("https://openrouter.ai/api/v1/chat/completions", orKey, model, [sysMsg, ...history], { "X-Title": "DebMitra" });
-    if (t) return json(200, { reply: t });
-  }
-  if (gemKey) {
-    const contents = history.map((x) => ({ role: x.role === "assistant" ? "model" : "user", parts: [{ text: x.content }] }));
-    for (const model of gemModels()) {
-      const res = await call(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { "x-goog-api-key": gemKey }, { systemInstruction: { parts: [{ text: system }] }, contents });
-      if (res.ok) {
-        const t = res.data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
-        if (t) return json(200, { reply: t });
+  const odia = lang === "or" || /[\u0B00-\u0B7F]/.test(lastUser);
+  const P = {
+    groq: async () => {
+      if (!groqKey) return null;
+      for (const model of [...new Set([process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"].filter(Boolean))]) {
+        const t = await openai("https://api.groq.com/openai/v1/chat/completions", groqKey, model, [sysMsg, ...history]);
+        if (t) return t;
       }
-      if (!res.skip) last = { status: res.status };
-    }
-  }
-  if (process.env.CUSTOM_API_URL && process.env.CUSTOM_API_KEY && process.env.CUSTOM_API_MODEL) {
-    const t = await openai(process.env.CUSTOM_API_URL, process.env.CUSTOM_API_KEY, process.env.CUSTOM_API_MODEL, [sysMsg, ...history]);
+      return null;
+    },
+    nvidia: async () => {
+      if (!nvKey) return null;
+      for (const model of [...new Set([process.env.NVIDIA_MODEL, "meta/llama-3.3-70b-instruct", "openai/gpt-oss-120b"].filter(Boolean))]) {
+        const t = await openai("https://integrate.api.nvidia.com/v1/chat/completions", nvKey, model, [sysMsg, ...history]);
+        if (t) return t;
+      }
+      return null;
+    },
+    openrouter: async () => {
+      if (!orKey) return null;
+      const model = process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free";
+      return openai("https://openrouter.ai/api/v1/chat/completions", orKey, model, [sysMsg, ...history], { "X-Title": "DebMitra" });
+    },
+    gemini: async () => {
+      if (!gemKey) return null;
+      const contents = history.map((x) => ({ role: x.role === "assistant" ? "model" : "user", parts: [{ text: x.content }] }));
+      for (const model of gemModels()) {
+        const res = await call(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { "x-goog-api-key": gemKey }, { systemInstruction: { parts: [{ text: system }] }, contents }, odia ? 4500 : undefined);
+        if (res.ok) {
+          const t = res.data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
+          if (t && !t.includes("\uFFFD")) return t;
+        }
+        if (!res.skip) { last = { status: res.status }; console.log("fail:", model, res.status, String(res.data?.error?.message || "").slice(0, 140)); }
+      }
+      return null;
+    },
+    custom: async () => {
+      if (!(process.env.CUSTOM_API_URL && process.env.CUSTOM_API_KEY && process.env.CUSTOM_API_MODEL)) return null;
+      return openai(process.env.CUSTOM_API_URL, process.env.CUSTOM_API_KEY, process.env.CUSTOM_API_MODEL, [sysMsg, ...history]);
+    },
+  };
+  // Odia ke liye Gemini pehle (Odia mein behtar), baaki ke liye Groq pehle
+  const order = odia ? ["gemini", "groq", "nvidia", "openrouter", "custom"] : ["groq", "nvidia", "openrouter", "gemini", "custom"];
+  for (const k of order) {
+    const t = await P[k]();
     if (t) return json(200, { reply: t });
   }
 
